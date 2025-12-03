@@ -1,0 +1,1052 @@
+"""
+Fake News Detection - Complete Training Pipeline
+=================================================
+
+This script trains both baseline and XLM-RoBERTa models for fake news detection.
+It can run on CPU (i7) but will be faster on GPU.
+
+Expected Runtime:
+- CPU (i7 7th gen): ~4-6 hours
+- GPU (CUDA): ~30-45 minutes
+
+Usage:
+    python train_model.py
+
+Output:
+    - models/xlmr_fake_news/           (XLM-RoBERTa model)
+    - models/logistic_regression.pkl   (Baseline model)
+    - models/tfidf_vectorizer.pkl      (TF-IDF vectorizer)
+    - models/metrics_summary.pkl       (Performance metrics)
+"""
+
+import os
+import sys
+import pandas as pd
+import numpy as np
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend for plotting
+import matplotlib.pyplot as plt
+import seaborn as sns
+from wordcloud import WordCloud
+import warnings
+warnings.filterwarnings('ignore')
+
+# Set style
+sns.set_style('whitegrid')
+plt.rcParams['figure.figsize'] = (12, 6)
+
+print("=" * 70)
+print("  FAKE NEWS DETECTION - TRAINING PIPELINE")
+print("=" * 70)
+print()
+
+# ============================================================================
+# SECTION 1: Environment Setup and Validation
+# ============================================================================
+print("🔧 Step 1/15: Environment Setup and Validation")
+print("-" * 70)
+
+# Check PyTorch and GPU availability
+import torch
+print(f"PyTorch version: {torch.__version__}")
+print(f"GPU Available: {torch.cuda.is_available()}")
+
+if torch.cuda.is_available():
+    print(f"GPU Name: {torch.cuda.get_device_name(0)}")
+    print(f"GPU Memory: {torch.cuda.get_device_properties(0).total_memory / 1e9:.2f} GB")
+    device = torch.device('cuda')
+else:
+    print("⚠️  WARNING: No GPU detected. Training will run on CPU (slower).")
+    print("   Expected time: 4-6 hours on i7 7th gen")
+    device = torch.device('cpu')
+
+print(f"Using device: {device}")
+print()
+
+# ============================================================================
+# SECTION 2: Dataset Loading
+# ============================================================================
+print("🔧 Step 2/15: Loading Dataset")
+print("-" * 70)
+
+# Auto-detect Kaggle vs Local environment
+if os.path.exists('/kaggle/input'):
+    print("📍 Running on Kaggle")
+    # List available datasets
+    print("\nAvailable datasets in /kaggle/input:")
+    for dataset in os.listdir('/kaggle/input'):
+        print(f"  - {dataset}")
+    
+    # Try to find dataset automatically
+    DATASET_PATH = None
+    for dataset_dir in os.listdir('/kaggle/input'):
+        candidate_path = os.path.join('/kaggle/input', dataset_dir)
+        if os.path.exists(os.path.join(candidate_path, 'true.csv')):
+            DATASET_PATH = candidate_path
+            break
+    
+    if DATASET_PATH is None:
+        print("\n⚠️  Dataset not found in /kaggle/input/")
+        print("Please add your dataset in Kaggle notebook settings!")
+        print("Expected files: true.csv and fake.csv")
+        sys.exit(1)
+    
+    print(f"\n✅ Using dataset: {DATASET_PATH}")
+else:
+    print("📍 Running locally")
+    DATASET_PATH = 'dataset'
+
+TRUE_CSV = os.path.join(DATASET_PATH, 'true.csv')
+FAKE_CSV = os.path.join(DATASET_PATH, 'fake.csv')
+
+# Validate files exist
+if not os.path.exists(TRUE_CSV):
+    print(f"❌ ERROR: File not found: {TRUE_CSV}")
+    sys.exit(1)
+if not os.path.exists(FAKE_CSV):
+    print(f"❌ ERROR: File not found: {FAKE_CSV}")
+    sys.exit(1)
+
+print(f"Loading: {TRUE_CSV}")
+print(f"Loading: {FAKE_CSV}")
+
+# Load datasets
+true_df = pd.read_csv(TRUE_CSV)
+fake_df = pd.read_csv(FAKE_CSV)
+
+# Add labels (0 = True news, 1 = Fake news)
+true_df['label'] = 0
+fake_df['label'] = 1
+
+# Merge and shuffle
+df = pd.concat([true_df, fake_df], ignore_index=True)
+df = df.sample(frac=1, random_state=42).reset_index(drop=True)
+
+print(f"\n✅ Dataset loaded successfully!")
+print(f"   Total samples: {len(df):,}")
+print(f"   True news: {len(true_df):,} ({len(true_df)/len(df)*100:.1f}%)")
+print(f"   Fake news: {len(fake_df):,} ({len(fake_df)/len(df)*100:.1f}%)")
+print(f"   Imbalance ratio: {max(len(fake_df), len(true_df))/min(len(fake_df), len(true_df)):.2f}:1")
+print()
+
+# ============================================================================
+# SECTION 3: Exploratory Data Analysis (EDA)
+# ============================================================================
+print("🔧 Step 3/15: Exploratory Data Analysis")
+print("-" * 70)
+
+# Combine title and text
+df['full_text'] = df['title'].fillna('') + ' ' + df['text'].fillna('')
+
+# Remove duplicates to reduce overfitting
+print("Checking for duplicate articles...")
+before_dedup = len(df)
+df = df.drop_duplicates(subset='full_text', keep='first')
+after_dedup = len(df)
+if before_dedup > after_dedup:
+    print(f"⚠️  Removed {before_dedup - after_dedup} duplicate articles ({(before_dedup-after_dedup)/before_dedup*100:.1f}%)")
+else:
+    print("✅ No duplicates found")
+
+df['text_length'] = df['full_text'].str.len()
+df['word_count'] = df['full_text'].str.split().str.len()
+
+# Calculate statistics
+print("Text Statistics by Label:")
+stats = df.groupby('label')[['text_length', 'word_count']].describe()
+print(stats.round(2))
+
+# Save EDA plots
+os.makedirs('reports/figures', exist_ok=True)
+
+# Plot 1: Class distribution
+fig, axes = plt.subplots(2, 2, figsize=(18, 12))
+
+class_counts = df['label'].value_counts()
+axes[0, 0].bar(['True News', 'Fake News'], class_counts.values, color=['green', 'red'], alpha=0.7)
+axes[0, 0].set_title('Class Distribution', fontsize=14, fontweight='bold')
+axes[0, 0].set_ylabel('Count')
+for i, v in enumerate(class_counts.values):
+    axes[0, 0].text(i, v + 100, str(v), ha='center', va='bottom', fontweight='bold')
+
+# Plot 2: Text length by label
+df.boxplot(column='text_length', by='label', ax=axes[0, 1])
+axes[0, 1].set_title('Text Length Distribution', fontsize=14, fontweight='bold')
+
+# Plot 3: Word count by label
+df.boxplot(column='word_count', by='label', ax=axes[1, 0])
+axes[1, 0].set_title('Word Count Distribution', fontsize=14, fontweight='bold')
+
+# Plot 4: Histogram
+axes[1, 1].hist(df[df['label']==0]['text_length'], bins=50, alpha=0.6, label='True', color='green')
+axes[1, 1].hist(df[df['label']==1]['text_length'], bins=50, alpha=0.6, label='Fake', color='red')
+axes[1, 1].set_title('Text Length Histogram', fontsize=14, fontweight='bold')
+axes[1, 1].legend()
+
+plt.tight_layout()
+plt.savefig('reports/figures/eda_overview.png', dpi=150, bbox_inches='tight')
+print("✅ EDA plots saved to: reports/figures/eda_overview.png")
+print()
+
+# ============================================================================
+# SECTION 4: Text Preprocessing
+# ============================================================================
+print("🔧 Step 4/15: Text Preprocessing")
+print("-" * 70)
+
+import re
+from html import unescape
+
+def clean_text(text):
+    """Clean English text for training"""
+    if pd.isna(text):
+        return ""
+    
+    text = str(text)
+    
+    # HTML unescape and remove tags
+    text = unescape(text)
+    text = re.sub(r'<[^>]+>', '', text)
+    
+    # Remove URLs and emails
+    text = re.sub(r'http\S+|www\S+', '', text)
+    text = re.sub(r'\S+@\S+', '', text)
+    
+    # Remove mentions and hashtags
+    text = re.sub(r'@\w+|#\w+', '', text)
+    
+    # Normalize whitespace
+    text = re.sub(r'\s+', ' ', text).strip()
+    
+    return text
+
+# Apply cleaning
+print("Cleaning text data...")
+df['cleaned_text'] = df['full_text'].apply(clean_text)
+
+# Remove empty texts
+df_clean = df[df['cleaned_text'].str.len() > 10].copy()
+print(f"Removed {len(df) - len(df_clean)} samples with insufficient text")
+print(f"Final dataset size: {len(df_clean):,} samples")
+print()
+
+# ============================================================================
+# SECTION 5: Train-Test Split
+# ============================================================================
+print("🔧 Step 5/15: Train-Test Split")
+print("-" * 70)
+
+from sklearn.model_selection import train_test_split
+
+# Split: 70% train, 15% validation, 15% test
+train_df, temp_df = train_test_split(
+    df_clean, test_size=0.3, stratify=df_clean['label'], random_state=42
+)
+val_df, test_df = train_test_split(
+    temp_df, test_size=0.5, stratify=temp_df['label'], random_state=42
+)
+
+print(f"Dataset Split:")
+print(f"  Train: {len(train_df):,} samples ({len(train_df)/len(df_clean)*100:.1f}%)")
+print(f"  Val:   {len(val_df):,} samples ({len(val_df)/len(df_clean)*100:.1f}%)")
+print(f"  Test:  {len(test_df):,} samples ({len(test_df)/len(df_clean)*100:.1f}%)")
+print()
+
+# ============================================================================
+# SECTION 6: TF-IDF Feature Extraction
+# ============================================================================
+print("🔧 Step 6/15: TF-IDF Feature Extraction")
+print("-" * 70)
+
+from sklearn.feature_extraction.text import TfidfVectorizer
+
+# Create TF-IDF vectorizer
+print("Creating TF-IDF features...")
+tfidf = TfidfVectorizer(max_features=5000, ngram_range=(1, 2), min_df=5, max_df=0.8)
+
+# Transform datasets
+X_train_tfidf = tfidf.fit_transform(train_df['cleaned_text'])
+X_val_tfidf = tfidf.transform(val_df['cleaned_text'])
+X_test_tfidf = tfidf.transform(test_df['cleaned_text'])
+
+y_train = train_df['label'].values
+y_val = val_df['label'].values
+y_test = test_df['label'].values
+
+print(f"✅ TF-IDF features created: {X_train_tfidf.shape}")
+print()
+
+# ============================================================================
+# SECTION 7: Handle Class Imbalance with SMOTE
+# ============================================================================
+print("🔧 Step 7/15: Applying SMOTE for Class Imbalance")
+print("-" * 70)
+
+# Try to import SMOTE, fallback to random oversampling if fails
+try:
+    from imblearn.over_sampling import SMOTE
+    print("Applying SMOTE (Synthetic Minority Over-sampling)...")
+    smote = SMOTE(random_state=42)
+    X_train_resampled, y_train_resampled = smote.fit_resample(X_train_tfidf, y_train)
+    print(f"✅ SMOTE applied successfully")
+except (ImportError, ModuleNotFoundError) as e:
+    print(f"⚠️  SMOTE import failed: {e}")
+    print("Using Random Oversampling as fallback...")
+    
+    # Manual random oversampling
+    from scipy.sparse import vstack
+    
+    # Find minority class
+    unique, counts = np.unique(y_train, return_counts=True)
+    minority_class = unique[np.argmin(counts)]
+    majority_class = unique[np.argmax(counts)]
+    
+    # Get indices
+    minority_indices = np.where(y_train == minority_class)[0]
+    majority_indices = np.where(y_train == majority_class)[0]
+    
+    # Oversample minority class
+    n_to_sample = len(majority_indices) - len(minority_indices)
+    oversampled_indices = np.random.choice(minority_indices, size=n_to_sample, replace=True)
+    
+    # Combine
+    all_indices = np.concatenate([minority_indices, oversampled_indices, majority_indices])
+    np.random.shuffle(all_indices)
+    
+    X_train_resampled = X_train_tfidf[all_indices]
+    y_train_resampled = y_train[all_indices]
+    print(f"✅ Random Oversampling applied")
+
+print(f"Before resampling: {np.bincount(y_train)}")
+print(f"After resampling:  {np.bincount(y_train_resampled)}")
+print()
+
+# ============================================================================
+# SECTION 8: Train Baseline Model (Logistic Regression)
+# ============================================================================
+print("🔧 Step 8/15: Training Baseline Model (Logistic Regression)")
+print("-" * 70)
+
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import classification_report, confusion_matrix, accuracy_score, f1_score
+
+print("Training Logistic Regression with SMOTE...")
+lr_model = LogisticRegression(max_iter=1000, random_state=42, n_jobs=-1)
+lr_model.fit(X_train_resampled, y_train_resampled)
+
+# Evaluate on validation set
+y_val_pred = lr_model.predict(X_val_tfidf)
+
+print("\n" + "=" * 70)
+print("  BASELINE MODEL RESULTS (Validation Set)")
+print("=" * 70)
+print(f"Accuracy:  {accuracy_score(y_val, y_val_pred):.4f}")
+print(f"F1-Score:  {f1_score(y_val, y_val_pred):.4f}")
+print("\nClassification Report:")
+print(classification_report(y_val, y_val_pred, target_names=['True News', 'Fake News']))
+
+# Save confusion matrix
+cm = confusion_matrix(y_val, y_val_pred)
+plt.figure(figsize=(8, 6))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', 
+            xticklabels=['True', 'Fake'], yticklabels=['True', 'Fake'])
+plt.title('Confusion Matrix - Logistic Regression + SMOTE')
+plt.ylabel('Actual')
+plt.xlabel('Predicted')
+plt.savefig('reports/figures/confusion_matrix_lr.png', dpi=150, bbox_inches='tight')
+print("✅ Confusion matrix saved to: reports/figures/confusion_matrix_lr.png")
+print()
+
+# ============================================================================
+# SECTION 9: Load XLM-RoBERTa Model
+# ============================================================================
+print("🔧 Step 9/15: Loading XLM-RoBERTa Model")
+print("-" * 70)
+
+from transformers import (
+    XLMRobertaTokenizer, 
+    XLMRobertaForSequenceClassification,
+    Trainer,
+    TrainingArguments,
+    EarlyStoppingCallback,
+)
+from datasets import Dataset
+
+# Load tokenizer and model
+model_name = 'xlm-roberta-base'
+print(f"Loading {model_name}...")
+
+tokenizer = XLMRobertaTokenizer.from_pretrained(model_name)
+model = XLMRobertaForSequenceClassification.from_pretrained(
+    model_name, 
+    num_labels=2
+)
+
+# Move to device
+model.to(device)
+
+print(f"✅ Model loaded on: {device}")
+print(f"   Model parameters: {sum(p.numel() for p in model.parameters()):,}")
+print()
+
+# ============================================================================
+# SECTION 10: Prepare Datasets for XLM-RoBERTa
+# ============================================================================
+print("🔧 Step 10/15: Tokenizing Datasets")
+print("-" * 70)
+
+def tokenize_function(examples):
+    """Tokenize text for XLM-RoBERTa"""
+    return tokenizer(
+        examples['text'], 
+        padding='max_length', 
+        truncation=True, 
+        max_length=512
+    )
+
+print("Creating HuggingFace datasets...")
+# Create datasets
+train_dataset = Dataset.from_pandas(
+    train_df[['cleaned_text', 'label']].rename(columns={'cleaned_text': 'text'})
+)
+val_dataset = Dataset.from_pandas(
+    val_df[['cleaned_text', 'label']].rename(columns={'cleaned_text': 'text'})
+)
+test_dataset = Dataset.from_pandas(
+    test_df[['cleaned_text', 'label']].rename(columns={'cleaned_text': 'text'})
+)
+
+print("Tokenizing...")
+# Tokenize
+train_dataset = train_dataset.map(tokenize_function, batched=True)
+val_dataset = val_dataset.map(tokenize_function, batched=True)
+test_dataset = test_dataset.map(tokenize_function, batched=True)
+
+# Set format for PyTorch
+train_dataset.set_format('torch', columns=['input_ids', 'attention_mask', 'label'])
+val_dataset.set_format('torch', columns=['input_ids', 'attention_mask', 'label'])
+test_dataset.set_format('torch', columns=['input_ids', 'attention_mask', 'label'])
+
+print(f"✅ Train dataset: {len(train_dataset):,} samples")
+print(f"✅ Val dataset:   {len(val_dataset):,} samples")
+print(f"✅ Test dataset:  {len(test_dataset):,} samples")
+print()
+
+# ============================================================================
+# SECTION 11: Configure Training
+# ============================================================================
+print("🔧 Step 11/15: Configuring Training")
+print("-" * 70)
+
+from sklearn.metrics import precision_recall_fscore_support
+
+def compute_metrics(pred):
+    """Compute evaluation metrics"""
+    labels = pred.label_ids
+    preds = pred.predictions.argmax(-1)
+    precision, recall, f1, _ = precision_recall_fscore_support(labels, preds, average='binary')
+    acc = accuracy_score(labels, preds)
+    return {
+        'accuracy': acc,
+        'f1': f1,
+        'precision': precision,
+        'recall': recall
+    }
+
+# Create output directory
+os.makedirs('models/xlmr_checkpoints', exist_ok=True)
+
+# Training arguments - Optimized to prevent overfitting
+training_args = TrainingArguments(
+    output_dir='models/xlmr_checkpoints',
+    num_train_epochs=1,  # REDUCED: 1 epoch to prevent overfitting
+    per_device_train_batch_size=8,  # SMALLER batch = better generalization
+    per_device_eval_batch_size=16,
+    gradient_accumulation_steps=2,  # Simulate batch_size=16 with less memory
+    warmup_ratio=0.1,  # 10% warmup (better than fixed steps)
+    weight_decay=0.01,  # L2 regularization
+    learning_rate=2e-5,  # Standard for fine-tuning
+    lr_scheduler_type='cosine',  # Cosine decay for smooth learning
+    logging_dir='models/logs',
+    logging_steps=50,  # More frequent logging for plots
+    eval_strategy='steps',  # Evaluate multiple times per epoch
+    eval_steps=250,  # Evaluate every 250 steps
+    save_strategy='steps',
+    save_steps=250,  # Save checkpoints frequently
+    save_total_limit=3,  # Keep only 3 best checkpoints
+    load_best_model_at_end=True,
+    metric_for_best_model='f1',
+    fp16=torch.cuda.is_available(),
+    report_to='none',
+    # Additional regularization
+    label_smoothing_factor=0.1,  # Prevents overconfidence
+    max_grad_norm=1.0,  # Gradient clipping
+)
+
+# Create Trainer with early stopping
+trainer = Trainer(
+    model=model,
+    args=training_args,
+    train_dataset=train_dataset,
+    eval_dataset=val_dataset,
+    compute_metrics=compute_metrics,
+    callbacks=[EarlyStoppingCallback(early_stopping_patience=2)],
+)
+
+print("✅ Trainer configured!")
+print(f"\nTraining Configuration (Anti-Overfitting Setup):")
+print(f"  - Epochs: {training_args.num_train_epochs} (reduced to prevent overfitting)")
+print(f"  - Batch size (effective): {training_args.per_device_train_batch_size * training_args.gradient_accumulation_steps}")
+print(f"  - Learning rate: {training_args.learning_rate}")
+print(f"  - LR scheduler: {training_args.lr_scheduler_type}")
+print(f"  - Label smoothing: {training_args.label_smoothing_factor}")
+print(f"  - Weight decay: {training_args.weight_decay}")
+print(f"  - Gradient clipping: {training_args.max_grad_norm}")
+print(f"  - Mixed precision (FP16): {training_args.fp16}")
+print(f"  - Device: {device}")
+print(f"  - Checkpoints: Saved to models/xlmr_checkpoints/")
+print(f"  - Format: PyTorch (.bin) + HuggingFace (config.json, tokenizer)")
+
+if device.type == 'cpu':
+    print(f"\n⚠️  Training on CPU - Expected time: ~1.5-2 hours")
+else:
+    print(f"\n⏱️  Training on GPU - Expected time: ~10-15 minutes")
+print()
+
+# ============================================================================
+# SECTION 12: Train XLM-RoBERTa Model
+# ============================================================================
+print("🔧 Step 12/15: Training XLM-RoBERTa Model")
+print("=" * 70)
+print("🚀 Starting training...")
+print("=" * 70)
+print()
+
+# Train model
+training_output = trainer.train()
+
+print("\n" + "=" * 70)
+print("✅ Training completed!")
+print("=" * 70)
+print(f"Training time: {training_output.metrics.get('train_runtime', 0):.2f} seconds")
+print(f"Training samples/sec: {training_output.metrics.get('train_samples_per_second', 0):.2f}")
+print()
+
+# Plot training metrics
+print("📊 Generating training plots...")
+
+# Extract metrics from logs
+import json
+import glob
+
+log_history = trainer.state.log_history
+
+# Separate training and evaluation logs
+train_logs = [log for log in log_history if 'loss' in log and 'eval_loss' not in log]
+eval_logs = [log for log in log_history if 'eval_loss' in log]
+
+if train_logs and eval_logs:
+    fig, axes = plt.subplots(1, 3, figsize=(20, 5))
+    
+    # Plot 1: Training Loss
+    train_steps = [log['step'] for log in train_logs if 'loss' in log]
+    train_losses = [log['loss'] for log in train_logs if 'loss' in log]
+    axes[0].plot(train_steps, train_losses, 'b-', linewidth=2, label='Training Loss')
+    axes[0].set_xlabel('Steps', fontsize=12)
+    axes[0].set_ylabel('Loss', fontsize=12)
+    axes[0].set_title('Training Loss Over Time', fontsize=14, fontweight='bold')
+    axes[0].grid(True, alpha=0.3)
+    axes[0].legend()
+    
+    # Plot 2: Learning Rate Schedule
+    if 'learning_rate' in train_logs[0]:
+        lr_steps = [log['step'] for log in train_logs if 'learning_rate' in log]
+        learning_rates = [log['learning_rate'] for log in train_logs if 'learning_rate' in log]
+        axes[1].plot(lr_steps, learning_rates, 'g-', linewidth=2, label='Learning Rate')
+        axes[1].set_xlabel('Steps', fontsize=12)
+        axes[1].set_ylabel('Learning Rate', fontsize=12)
+        axes[1].set_title('Learning Rate Schedule (Cosine)', fontsize=14, fontweight='bold')
+        axes[1].grid(True, alpha=0.3)
+        axes[1].legend()
+    
+    # Plot 3: Validation Loss
+    eval_steps = [log['step'] for log in eval_logs if 'eval_loss' in log]
+    eval_losses = [log['eval_loss'] for log in eval_logs if 'eval_loss' in log]
+    axes[2].plot(eval_steps, eval_losses, 'r-', linewidth=2, marker='o', markersize=8, label='Validation Loss')
+    axes[2].set_xlabel('Steps', fontsize=12)
+    axes[2].set_ylabel('Loss', fontsize=12)
+    axes[2].set_title('Validation Loss (Checkpoints)', fontsize=14, fontweight='bold')
+    axes[2].grid(True, alpha=0.3)
+    axes[2].legend()
+    
+    plt.tight_layout()
+    plt.savefig('reports/figures/training_curves.png', dpi=150, bbox_inches='tight')
+    print("✅ Training curves saved to: reports/figures/training_curves.png")
+    plt.close()
+else:
+    print("⚠️  Not enough logging data to generate plots")
+
+print()
+
+# ============================================================================
+# SECTION 13: Evaluate on Test Set
+# ============================================================================
+print("🔧 Step 13/15: Evaluating on Test Set")
+print("-" * 70)
+
+# Evaluate
+test_results = trainer.evaluate(test_dataset)
+
+print("\n" + "=" * 70)
+print("  XLM-ROBERTA TEST SET RESULTS")
+print("=" * 70)
+for key, value in test_results.items():
+    if not key.startswith('eval_'):
+        continue
+    metric_name = key.replace('eval_', '').upper()
+    print(f"{metric_name:.<20} {value:.4f}")
+print("=" * 70)
+
+# Get predictions for confusion matrix
+predictions = trainer.predict(test_dataset)
+y_pred = predictions.predictions.argmax(-1)
+y_true = predictions.label_ids
+
+# Save confusion matrix
+cm = confusion_matrix(y_true, y_pred)
+plt.figure(figsize=(8, 6))
+sns.heatmap(cm, annot=True, fmt='d', cmap='Greens', 
+            xticklabels=['True News', 'Fake News'], 
+            yticklabels=['True News', 'Fake News'])
+plt.title('Confusion Matrix - XLM-RoBERTa')
+plt.ylabel('Actual')
+plt.xlabel('Predicted')
+plt.savefig('reports/figures/confusion_matrix_xlmr.png', dpi=150, bbox_inches='tight')
+print("\n✅ Confusion matrix saved to: reports/figures/confusion_matrix_xlmr.png")
+
+# Detailed classification report
+print("\nDetailed Classification Report:")
+print(classification_report(y_true, y_pred, target_names=['True News', 'Fake News']))
+print()
+
+# ============================================================================
+# SECTION 14: Save Models
+# ============================================================================
+print("🔧 Step 14/15: Saving Models")
+print("-" * 70)
+
+import pickle
+
+# Create models directory (use /kaggle/working on Kaggle)
+if os.path.exists('/kaggle/working'):
+    models_dir = '/kaggle/working'
+    print("📍 Saving to Kaggle working directory")
+else:
+    models_dir = 'models'
+    os.makedirs(models_dir, exist_ok=True)
+    print("📍 Saving to local models directory")
+
+# Save XLM-RoBERTa model
+output_dir = os.path.join(models_dir, 'xlmr_fake_news')
+model.save_pretrained(output_dir)
+tokenizer.save_pretrained(output_dir)
+
+print(f"✅ XLM-RoBERTa saved to: {output_dir}")
+print(f"\n📁 Model files saved:")
+for file in os.listdir(output_dir):
+    file_path = os.path.join(output_dir, file)
+    if os.path.isfile(file_path):
+        size_mb = os.path.getsize(file_path) / (1024 * 1024)
+        print(f"  - {file} ({size_mb:.2f} MB)")
+
+print(f"\n💡 Model Format:")
+print(f"  - Type: PyTorch (.bin) + HuggingFace")
+print(f"  - Reusable: YES - Use with transformers library")
+print(f"  - Compatible: AutoModel.from_pretrained('{output_dir}')")
+print(f"  - Files:")
+print(f"    • pytorch_model.bin - Model weights (1.1 GB)")
+print(f"    • config.json - Model configuration")
+print(f"    • tokenizer files - For text preprocessing")
+
+# Save baseline model
+lr_path = os.path.join(models_dir, 'logistic_regression.pkl')
+with open(lr_path, 'wb') as f:
+    pickle.dump(lr_model, f)
+print(f"✅ Logistic Regression saved to: {lr_path}")
+
+# Save TF-IDF vectorizer
+tfidf_path = os.path.join(models_dir, 'tfidf_vectorizer.pkl')
+with open(tfidf_path, 'wb') as f:
+    pickle.dump(tfidf, f)
+print(f"✅ TF-IDF vectorizer saved to: {tfidf_path}")
+
+# Save metrics summary
+metrics_summary = {
+    'logistic_regression': {
+        'accuracy': accuracy_score(y_val, y_val_pred),
+        'f1': f1_score(y_val, y_val_pred),
+        'classification_report': classification_report(y_val, y_val_pred, output_dict=True)
+    },
+    'xlm_roberta': test_results
+}
+
+metrics_path = os.path.join(models_dir, 'metrics_summary.pkl')
+with open(metrics_path, 'wb') as f:
+    pickle.dump(metrics_summary, f)
+print(f"✅ Metrics summary saved to: {metrics_path}")
+print()
+
+# ============================================================================
+# SECTION 15: Final Summary
+# ============================================================================
+print("🔧 Step 15/15: Final Summary")
+print("=" * 70)
+
+# Create comparison
+from sklearn.metrics import precision_recall_fscore_support
+
+lr_precision, lr_recall, lr_f1, _ = precision_recall_fscore_support(y_val, y_val_pred, average='binary')
+
+comparison_data = {
+    'Model': ['Logistic Regression + SMOTE', 'XLM-RoBERTa'],
+    'Accuracy': [
+        f"{accuracy_score(y_val, y_val_pred):.4f}",
+        f"{test_results['eval_accuracy']:.4f}"
+    ],
+    'F1-Score': [
+        f"{lr_f1:.4f}",
+        f"{test_results['eval_f1']:.4f}"
+    ],
+    'Precision': [
+        f"{lr_precision:.4f}",
+        f"{test_results['eval_precision']:.4f}"
+    ],
+    'Recall': [
+        f"{lr_recall:.4f}",
+        f"{test_results['eval_recall']:.4f}"
+    ]
+}
+
+comparison_df = pd.DataFrame(comparison_data)
+
+print("\n📊 FINAL MODEL COMPARISON")
+print("=" * 70)
+print(comparison_df.to_string(index=False))
+print("=" * 70)
+
+print("\n🎉 Training Pipeline Completed Successfully!")
+print("\n📁 Output Files:")
+if os.path.exists('/kaggle/working'):
+    print("   Models (in /kaggle/working - check Output tab):")
+    print("     - xlmr_fake_news/")
+    print("     - logistic_regression.pkl")
+    print("     - tfidf_vectorizer.pkl")
+    print("     - metrics_summary.pkl")
+else:
+    print("   Models:")
+    print("     - models/xlmr_fake_news/")
+    print("     - models/logistic_regression.pkl")
+    print("     - models/tfidf_vectorizer.pkl")
+    print("     - models/metrics_summary.pkl")
+print("   Figures:")
+print("     - reports/figures/eda_overview.png")
+print("     - reports/figures/confusion_matrix_lr.png")
+print("     - reports/figures/confusion_matrix_xlmr.png")
+
+print("\n🚀 Next Steps:")
+if os.path.exists('/kaggle/working'):
+    print("   [ON KAGGLE]")
+    print("   1. Go to 'Output' tab (top right)")
+    print("   2. Download 'xlmr_fake_news' folder")
+    print("   3. Download .pkl files")
+    print("   4. Use locally for inference")
+else:
+    print("   [LOCAL]")
+    print("   1. Test the model: python -c 'from src.models.inference import FakeNewsDetector; ...'")
+    print("   2. Launch UI: streamlit run app/app.py")
+    print("   3. Run inference notebook: notebooks/05_inference_arabic.ipynb")
+
+print("\n" + "=" * 70)
+print("  ALL DONE! 🎊")
+print("=" * 70)
+======================================================================
+  FAKE NEWS DETECTION - TRAINING PIPELINE
+======================================================================
+
+🔧 Step 1/15: Environment Setup and Validation
+----------------------------------------------------------------------
+PyTorch version: 2.6.0+cu124
+GPU Available: True
+GPU Name: Tesla T4
+GPU Memory: 15.83 GB
+Using device: cuda
+
+🔧 Step 2/15: Loading Dataset
+----------------------------------------------------------------------
+📍 Running on Kaggle
+
+Available datasets in /kaggle/input:
+  - dataset-news
+
+✅ Using dataset: /kaggle/input/dataset-news
+Loading: /kaggle/input/dataset-news/true.csv
+Loading: /kaggle/input/dataset-news/fake.csv
+
+✅ Dataset loaded successfully!
+   Total samples: 44,898
+   True news: 21,417 (47.7%)
+   Fake news: 23,481 (52.3%)
+   Imbalance ratio: 1.10:1
+
+🔧 Step 3/15: Exploratory Data Analysis
+----------------------------------------------------------------------
+Checking for duplicate articles...
+⚠️  Removed 5793 duplicate articles (12.9%)
+Text Statistics by Label:
+      text_length                                                            \
+            count     mean      std   min      25%     50%     75%      max   
+label                                                                         
+0         21197.0  2444.36  1683.58  32.0   973.00  2282.0  3292.0  29849.0   
+1         17908.0  2578.70  2210.73  31.0  1669.75  2292.0  3074.0  51893.0   
+
+      word_count                                                    
+           count    mean     std  min    25%    50%    75%     max  
+label                                                               
+0        21197.0  394.81  273.77  4.0  157.0  368.0  533.0  5181.0  
+1        17908.0  429.02  357.15  2.0  279.0  385.0  514.0  8148.0  
+✅ EDA plots saved to: reports/figures/eda_overview.png
+
+🔧 Step 4/15: Text Preprocessing
+----------------------------------------------------------------------
+Cleaning text data...
+Removed 5 samples with insufficient text
+Final dataset size: 39,100 samples
+
+🔧 Step 5/15: Train-Test Split
+----------------------------------------------------------------------
+Dataset Split:
+  Train: 27,370 samples (70.0%)
+  Val:   5,865 samples (15.0%)
+  Test:  5,865 samples (15.0%)
+
+🔧 Step 6/15: TF-IDF Feature Extraction
+----------------------------------------------------------------------
+Creating TF-IDF features...
+✅ TF-IDF features created: (27370, 5000)
+
+🔧 Step 7/15: Applying SMOTE for Class Imbalance
+----------------------------------------------------------------------
+⚠️  SMOTE import failed: No module named 'sklearn.utils._metadata_requests'
+Using Random Oversampling as fallback...
+✅ Random Oversampling applied
+Before resampling: [14838 12532]
+After resampling:  [14838 14838]
+
+🔧 Step 8/15: Training Baseline Model (Logistic Regression)
+----------------------------------------------------------------------
+Training Logistic Regression with SMOTE...
+
+======================================================================
+  BASELINE MODEL RESULTS (Validation Set)
+======================================================================
+Accuracy:  0.9889
+F1-Score:  0.9879
+
+Classification Report:
+              precision    recall  f1-score   support
+
+   True News       0.99      0.99      0.99      3179
+   Fake News       0.99      0.99      0.99      2686
+
+    accuracy                           0.99      5865
+   macro avg       0.99      0.99      0.99      5865
+weighted avg       0.99      0.99      0.99      5865
+
+✅ Confusion matrix saved to: reports/figures/confusion_matrix_lr.png
+
+🔧 Step 9/15: Loading XLM-RoBERTa Model
+----------------------------------------------------------------------
+2025-12-02 15:16:22.069715: E external/local_xla/xla/stream_executor/cuda/cuda_fft.cc:477] Unable to register cuFFT factory: Attempting to register factory for plugin cuFFT when one has already been registered
+WARNING: All log messages before absl::InitializeLog() is called are written to STDERR
+E0000 00:00:1764688582.253816      20 cuda_dnn.cc:8310] Unable to register cuDNN factory: Attempting to register factory for plugin cuDNN when one has already been registered
+E0000 00:00:1764688582.304910      20 cuda_blas.cc:1418] Unable to register cuBLAS factory: Attempting to register factory for plugin cuBLAS when one has already been registered
+---------------------------------------------------------------------------
+AttributeError                            Traceback (most recent call last)
+AttributeError: 'MessageFactory' object has no attribute 'GetPrototype'
+---------------------------------------------------------------------------
+AttributeError                            Traceback (most recent call last)
+AttributeError: 'MessageFactory' object has no attribute 'GetPrototype'
+---------------------------------------------------------------------------
+AttributeError                            Traceback (most recent call last)
+AttributeError: 'MessageFactory' object has no attribute 'GetPrototype'
+---------------------------------------------------------------------------
+AttributeError                            Traceback (most recent call last)
+AttributeError: 'MessageFactory' object has no attribute 'GetPrototype'
+---------------------------------------------------------------------------
+AttributeError                            Traceback (most recent call last)
+AttributeError: 'MessageFactory' object has no attribute 'GetPrototype'
+Loading xlm-roberta-base...
+tokenizer_config.json: 100%
+ 25.0/25.0 [00:00<00:00, 3.48kB/s]
+sentencepiece.bpe.model: 100%
+ 5.07M/5.07M [00:00<00:00, 32.5MB/s]
+tokenizer.json: 100%
+ 9.10M/9.10M [00:00<00:00, 21.8MB/s]
+config.json: 100%
+ 615/615 [00:00<00:00, 73.7kB/s]
+model.safetensors: 100%
+ 1.12G/1.12G [00:03<00:00, 888MB/s]
+Some weights of XLMRobertaForSequenceClassification were not initialized from the model checkpoint at xlm-roberta-base and are newly initialized: ['classifier.dense.bias', 'classifier.dense.weight', 'classifier.out_proj.bias', 'classifier.out_proj.weight']
+You should probably TRAIN this model on a down-stream task to be able to use it for predictions and inference.
+✅ Model loaded on: cuda
+   Model parameters: 278,045,186
+
+🔧 Step 10/15: Tokenizing Datasets
+----------------------------------------------------------------------
+Creating HuggingFace datasets...
+Tokenizing...
+Map: 100%
+ 27370/27370 [01:01<00:00, 441.72 examples/s]
+Map: 100%
+ 5865/5865 [00:12<00:00, 452.81 examples/s]
+Map: 100%
+ 5865/5865 [00:12<00:00, 450.93 examples/s]
+✅ Train dataset: 27,370 samples
+✅ Val dataset:   5,865 samples
+✅ Test dataset:  5,865 samples
+
+🔧 Step 11/15: Configuring Training
+----------------------------------------------------------------------
+✅ Trainer configured!
+
+Training Configuration (Anti-Overfitting Setup):
+  - Epochs: 1 (reduced to prevent overfitting)
+  - Batch size (effective): 16
+  - Learning rate: 2e-05
+  - LR scheduler: SchedulerType.COSINE
+  - Label smoothing: 0.1
+  - Weight decay: 0.01
+  - Gradient clipping: 1.0
+  - Mixed precision (FP16): True
+  - Device: cuda
+  - Checkpoints: Saved to models/xlmr_checkpoints/
+  - Format: PyTorch (.bin) + HuggingFace (config.json, tokenizer)
+
+⏱️  Training on GPU - Expected time: ~10-15 minutes
+
+🔧 Step 12/15: Training XLM-RoBERTa Model
+======================================================================
+🚀 Starting training...
+======================================================================
+
+ [856/856 38:07, Epoch 1/1]
+Step	Training Loss	Validation Loss	Accuracy	F1	Precision	Recall
+250	0.206000	0.204531	0.997783	0.997581	0.997025	0.998138
+500	0.200500	0.203050	0.998636	0.998512	0.997400	0.999628
+750	0.199000	0.200415	0.999318	0.999255	0.999627	0.998883
+======================================================================
+✅ Training completed!
+======================================================================
+Training time: 2291.23 seconds
+Training samples/sec: 11.95
+
+📊 Generating training plots...
+✅ Training curves saved to: reports/figures/training_curves.png
+
+🔧 Step 13/15: Evaluating on Test Set
+----------------------------------------------------------------------
+======================================================================
+  XLM-ROBERTA TEST SET RESULTS
+======================================================================
+LOSS................ 0.1996
+ACCURACY............ 0.9997
+F1.................. 0.9996
+PRECISION........... 1.0000
+RECALL.............. 0.9993
+RUNTIME............. 120.3644
+SAMPLES_PER_SECOND.. 48.7270
+STEPS_PER_SECOND.... 1.5290
+======================================================================
+
+✅ Confusion matrix saved to: reports/figures/confusion_matrix_xlmr.png
+
+Detailed Classification Report:
+              precision    recall  f1-score   support
+
+   True News       1.00      1.00      1.00      3180
+   Fake News       1.00      1.00      1.00      2685
+
+    accuracy                           1.00      5865
+   macro avg       1.00      1.00      1.00      5865
+weighted avg       1.00      1.00      1.00      5865
+
+
+ Step 14/15: Saving Models
+----------------------------------------------------------------------
+ Saving to Kaggle working directory
+ XLM-RoBERTa saved to: /kaggle/working/xlmr_fake_news
+
+📁 Model files saved:
+  - model.safetensors (1060.68 MB)
+  - special_tokens_map.json (0.00 MB)
+  - sentencepiece.bpe.model (4.83 MB)
+  - tokenizer_config.json (0.00 MB)
+  - config.json (0.00 MB)
+
+💡 Model Format:
+  - Type: PyTorch (.bin) + HuggingFace
+  - Reusable: YES - Use with transformers library
+  - Compatible: AutoModel.from_pretrained('/kaggle/working/xlmr_fake_news')
+  - Files:
+    • pytorch_model.bin - Model weights (1.1 GB)
+    • config.json - Model configuration
+    • tokenizer files - For text preprocessing
+✅ Logistic Regression saved to: /kaggle/working/logistic_regression.pkl
+✅ TF-IDF vectorizer saved to: /kaggle/working/tfidf_vectorizer.pkl
+✅ Metrics summary saved to: /kaggle/working/metrics_summary.pkl
+
+🔧 Step 15/15: Final Summary
+======================================================================
+
+📊 FINAL MODEL COMPARISON
+======================================================================
+                      Model Accuracy F1-Score Precision Recall
+Logistic Regression + SMOTE   0.9889   0.9879    0.9903 0.9855
+                XLM-RoBERTa   0.9997   0.9996    1.0000 0.9993
+======================================================================
+
+🎉 Training Pipeline Completed Successfully!
+
+📁 Output Files:
+   Models (in /kaggle/working - check Output tab):
+     - xlmr_fake_news/
+     - logistic_regression.pkl
+     - tfidf_vectorizer.pkl
+     - metrics_summary.pkl
+   Figures:
+     - reports/figures/eda_overview.png
+     - reports/figures/confusion_matrix_lr.png
+     - reports/figures/confusion_matrix_xlmr.png
+
+🚀 Next Steps:
+   [ON KAGGLE]
+   1. Go to 'Output' tab (top right)
+   2. Download 'xlmr_fake_news' folder
+   3. Download .pkl files
+   4. Use locally for inference
+
+======================================================================
+  ALL DONE! 🎊
+======================================================================
+import shutil
+import os
+
+# Create zip archive
+shutil.make_archive('/kaggle/working/model_package', 'zip', '/kaggle/working', 'xlmr_fake_news')
+
+print("✅ Model packaged!")
+print(f"Size: {os.path.getsize('/kaggle/working/model_package.zip') / (1024**3):.2f} GB")
+print("Download from Output tab: model_package.zip")
+✅ Model packaged!
+Size: 0.77 GB
+Download from Output tab: model_package.zip
